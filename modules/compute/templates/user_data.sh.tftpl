@@ -1,0 +1,47 @@
+#!/bin/bash
+# Installation d'un serveur Web léger (nginx) affichant l'identité de l'instance.
+set -euxo pipefail
+
+dnf install -y nginx
+
+# Métadonnées via IMDSv2 (jeton obligatoire, imposé par le Launch Template)
+TOKEN=$(curl -sX PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+INSTANCE_ID=$(md instance-id)
+AZ=$(md placement/availability-zone)
+PRIVATE_IP=$(md local-ipv4)
+HOST=$(hostname)
+
+cat > /usr/share/nginx/html/index.html <<EOF
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>${project} - ${environment}</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0; display:flex; justify-content:center; padding-top:10vh; }
+    .card { background:#1e293b; padding:2rem 3rem; border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,.4); }
+    h1 { margin-top:0; color:#38bdf8; }
+    td { padding:.3rem 1rem .3rem 0; } td:first-child { color:#94a3b8; }
+    .env { display:inline-block; padding:.2rem .6rem; border-radius:6px; background:#f59e0b; color:#111; font-weight:bold; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Terraform Cloud Project</h1>
+    <p>Environnement : <span class="env">${environment}</span></p>
+    <table>
+      <tr><td>Host</td><td>$HOST</td></tr>
+      <tr><td>Instance ID</td><td>$INSTANCE_ID</td></tr>
+      <tr><td>Zone</td><td>$AZ</td></tr>
+      <tr><td>IP privée</td><td>$PRIVATE_IP</td></tr>
+    </table>
+  </div>
+</body>
+</html>
+EOF
+
+# Endpoint de health check du Target Group
+echo "OK $INSTANCE_ID" > /usr/share/nginx/html/health
+
+systemctl enable --now nginx
