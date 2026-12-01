@@ -1,0 +1,260 @@
+name: Terraform CI/CD
+
+# - Pull Request vers main  : fmt + validate + plan des 3 environnements, plan publié en commentaire.
+# - Push sur main (protégée): plan + apply automatique de dev uniquement.
+# - Lancement manuel        : plan / apply / destroy d'un environnement choisi ;
+#                             apply et destroy de test et prod exigent une approbation
+#                             (GitHub Environments avec "Required reviewers").
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "modules/**"
+      - "environments/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "modules/**"
+      - "environments/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environnement ciblé"
+        required: true
+        type: choice
+        options: [dev, test, prod]
+      action:
+        description: "Action"
+        required: true
+        type: choice
+        options: [plan, apply, destroy]
+
+permissions:
+  contents: read
+  pull-requests: write # commentaire du plan sur la PR
+
+env:
+  TF_VERSION: "1.10.5"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  # ------------------------------------------------------------------ Qualité
+  fmt:
+    name: Format (terraform fmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive -diff
+
+  # ------------------------------------------------------------------ Matrice
+  setup:
+    name: Environnements ciblés
+    runs-on: ubuntu-latest
+    outputs:
+      envs: ${{ steps.m.outputs.envs }}
+    steps:
+      - id: m
+        run: |
+          case "${{ github.event_name }}" in
+            pull_request)      echo 'envs=["dev","test","prod"]' >> "$GITHUB_OUTPUT" ;;
+            push)              echo 'envs=["dev"]' >> "$GITHUB_OUTPUT" ;;
+            workflow_dispatch) echo 'envs=["${{ inputs.environment }}"]' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  # ------------------------------------------------------------------ Plan
+  plan:
+    name: Plan (${{ matrix.environment }})
+    needs: [fmt, setup]
+    if: github.event_name != 'workflow_dispatch' || inputs.action != 'destroy'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJson(needs.setup.outputs.envs) }}
+    concurrency:
+      group: tf-${{ matrix.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # Learner Lab : identifiants temporaires stockés dans les secrets GitHub (masqués dans les logs).
+      # Sur un compte AWS standard, remplacer par OIDC : role-to-assume + permissions id-token: write.
+      - name: Authentification AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: terraform plan
+        id: plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Résumé du plan
+        run: |
+          {
+            echo "## Plan Terraform — ${{ matrix.environment }}"
+            echo '```'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '```'
+            echo '<details><summary>Plan complet</summary>'
+            echo
+            echo '```hcl'
+            head -c 60000 plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Seul plan.txt est publié : le fichier binaire tfplan contient les valeurs
+      # sensibles en clair (mot de passe RDS généré) et ne doit pas sortir du runner.
+      - name: Publier le plan lisible (artefact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}/plan.txt
+          retention-days: 5
+
+      - name: Commenter la PR avec le plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          ENV_NAME: ${{ matrix.environment }}
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync(`environments/${process.env.ENV_NAME}/plan.txt`, 'utf8');
+            const summary = (plan.match(/^(Plan:.*|No changes.*)$/m) || ['(voir le plan)'])[0];
+            const body = [
+              `### Terraform plan — \`${process.env.ENV_NAME}\``,
+              `**${summary}**`,
+              '<details><summary>Afficher le plan</summary>', '',
+              '```hcl', plan.slice(0, 60000), '```', '</details>',
+              `_Run #${context.runNumber} — ${context.sha.substring(0, 7)}_`
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body
+            });
+
+  # ------------------------------------------------------------------ Apply
+  apply:
+    name: Apply (${{ matrix.environment }})
+    needs: [setup, plan]
+    # Jamais depuis une PR ni depuis une branche non protégée.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: ${{ fromJson(needs.setup.outputs.envs) }}
+    # L'environnement GitHub porte la règle d'approbation manuelle (test, prod).
+    environment:
+      name: ${{ matrix.environment }}
+    concurrency:
+      group: tf-${{ matrix.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      # Plan recalculé sur le même commit après approbation, puis appliqué tel quel.
+      - name: terraform plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan | tee plan-apply.txt
+          grep -E '^(Plan:|No changes)' plan-apply.txt >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: terraform apply
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Sorties
+        run: |
+          echo "## Déploiement ${{ matrix.environment }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "URL : $(terraform output -raw alb_url)" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------ Destroy
+  destroy:
+    name: Destroy (${{ inputs.environment }})
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy' && github.ref == 'refs/heads/main'
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+    concurrency:
+      group: tf-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: environments/${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: terraform plan -destroy
+        run: terraform plan -destroy -input=false -no-color -out=destroy.tfplan
+
+      - name: terraform apply (destroy)
+        run: terraform apply -input=false -auto-approve destroy.tfplan
