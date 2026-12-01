@@ -7,7 +7,7 @@ output "bucket_id" {
 
 output "bucket_arn" {
   description = "ARN du bucket."
-  value       = aws_s3_bucket.this.arn
+  value       = local.bucket_arn
 }
 
 output "alb_log_prefix" {

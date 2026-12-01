@@ -220,6 +220,7 @@ Limites :
 | `ExpiredToken` / `InvalidClientTokenId` | Session Lab expirée : relancer *Start Lab*, recopier les identifiants, `./scripts/update-github-secrets.sh` |
 | `Error acquiring the state lock` | Un autre plan/apply tourne. Sinon : `terraform force-unlock <ID>` |
 | `AccessDenied ... iam:CreateRole` | Laisser `create_instance_role = false` en Learner Lab |
+| `AccessDenied ... s3:GetBucketObjectLockConfiguration` (SCP) | Learner Lab bloque cette lecture, faite par la ressource `aws_s3_bucket`. Les buckets sont donc créés et supprimés par l'AWS CLI (`modules/storage/scripts/s3-bucket.sh`) ; Terraform gère tous leurs réglages. `bash` + `aws` requis dans le PATH |
 | Targets `unhealthy` | Attendre ~3 min (user_data) ; vérifier la NAT et `curl /health` via Session Manager |
 | `Backend configuration changed` | `./scripts/tf.sh dev init` (utilise `-reconfigure`) |
 | `BucketAlreadyExists` au bootstrap | Changer `project_name` (le nom inclut l'ID de compte) |
