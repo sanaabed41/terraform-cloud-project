@@ -1,0 +1,29 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+destroy.tfplan
+plan.txt
+plan-apply.txt
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Secrets : ne jamais versionner
+*.secret.tfvars
+secrets.auto.tfvars
+.env
+*.pem
+.aws/
+
+# Divers
+.DS_Store
+.idea/
+.vscode/
