@@ -11,7 +11,7 @@ resource "aws_security_group" "alb" {
 
 resource "aws_security_group" "app" {
   name        = "${var.name_prefix}-sg-app"
-  description = "Instances applicatives : trafic Web uniquement depuis l'ALB"
+  description = "Instances applicatives : trafic Web uniquement depuis le load balancer"
   vpc_id      = var.vpc_id
   tags        = merge(var.tags, { Name = "${var.name_prefix}-sg-app" })
 }
@@ -47,7 +47,7 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_app" {
 # ---------------------------------------------------------------- App
 resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
   security_group_id            = aws_security_group.app.id
-  description                  = "Web uniquement depuis le SG de l'ALB"
+  description                  = "Web uniquement depuis le SG du load balancer"
   referenced_security_group_id = aws_security_group.alb.id
   ip_protocol                  = "tcp"
   from_port                    = var.app_port
@@ -68,7 +68,7 @@ resource "aws_vpc_security_group_egress_rule" "app_outbound" {
 
 resource "aws_vpc_security_group_egress_rule" "app_to_db" {
   security_group_id            = aws_security_group.app.id
-  description                  = "Vers la base de données"
+  description                  = "Vers la base de donnees"
   referenced_security_group_id = aws_security_group.db.id
   ip_protocol                  = "tcp"
   from_port                    = var.db_port
@@ -78,7 +78,7 @@ resource "aws_vpc_security_group_egress_rule" "app_to_db" {
 # ---------------------------------------------------------------- DB
 resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
   security_group_id            = aws_security_group.db.id
-  description                  = "Base de données uniquement depuis le SG applicatif"
+  description                  = "Base de donnees uniquement depuis le SG applicatif"
   referenced_security_group_id = aws_security_group.app.id
   ip_protocol                  = "tcp"
   from_port                    = var.db_port
